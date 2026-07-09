@@ -156,10 +156,11 @@ static inline void sincosf_approx(float x, float *out_s, float *out_c)
 }
 #define atan2_approx(y,x)   atan2f(y,x)
 #define acos_approx(x)      acosf(x)
+#define asin_qpprox(x)      asinf(x)
 #define tan_approx(x)       tanf(x)
 #define exp_approx(x)       expf(x)
 #define log_approx(x)       logf(x)
-#define pow_approx(a, b)    powf(b, a)
+#define pow_approx(a, b)    powf(a,b)
 #endif
 
 void arraySubInt32(int32_t *dest, const int32_t *array1, const int32_t *array2, int count);
