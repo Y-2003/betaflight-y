@@ -44,6 +44,7 @@
 
 #include "flight/pid.h"
 #include "flight/failsafe.h"
+#include "flight/autonomous_mode.h"
 
 #include "io/beeper.h"
 #include "io/usb_cdc_hid.h"
@@ -181,6 +182,10 @@ void processRcStickPositions(void)
             // Arming via ARM BOX
             tryArm();
         } else {
+            if (ARMING_FLAG(ARMED) && autonomousModeShouldHoldArmed()) {
+                rcDisarmTicks = 0;
+                return;
+            }
             resetTryingToArm();
             // Disarming via ARM BOX
               disarmUserRequested = true;

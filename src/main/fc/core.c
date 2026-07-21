@@ -60,6 +60,7 @@
 #include "fc/stats.h"
 
 #include "flight/failsafe.h"
+#include "flight/autonomous_mode.h"
 #include "flight/gps_rescue.h"
 #include "flight/alt_hold.h"
 #include "flight/pos_hold.h"
@@ -681,6 +682,98 @@ if (isMotorProtocolDshot()) {
             }
         }
     }
+
+}
+
+bool tryAutonomousArm(void)
+{
+    updateArmingStatus();
+
+    const armingDisableFlags_e ignoredAutonomousArmFlags =
+        ARMING_DISABLED_FAILSAFE |
+        ARMING_DISABLED_RX_FAILSAFE |
+        ARMING_DISABLED_NOT_DISARMED |
+        ARMING_DISABLED_BOXFAILSAFE |
+        ARMING_DISABLED_ANGLE |
+        ARMING_DISABLED_NOPREARM |
+        ARMING_DISABLED_ARM_SWITCH;
+
+    const armingDisableFlags_e blockingFlags = getArmingDisableFlags() & ~ignoredAutonomousArmFlags;
+    if (blockingFlags) {
+        resetTryingToArm();
+        return false;
+    }
+
+    if (ARMING_FLAG(ARMED)) {
+        return true;
+    }
+
+    const timeUs_t currentTimeUs = micros();
+
+#ifdef USE_DSHOT
+    if (isMotorProtocolDshot()) {
+        crashFlipModeActive = IS_RC_MODE_ACTIVE(BOXCRASHFLIP);
+        setMotorSpinDirection(crashFlipModeActive ? DSHOT_CMD_SPIN_DIRECTION_REVERSED : DSHOT_CMD_SPIN_DIRECTION_NORMAL);
+    }
+#endif
+
+#ifdef USE_OSD
+    osdSuppressStats(false);
+#endif
+#ifdef USE_RPM_LIMIT
+    mixerResetRpmLimiter();
+#endif
+    ENABLE_ARMING_FLAG(ARMED);
+
+#ifdef USE_RC_STATS
+    NotifyRcStatsArming();
+#endif
+
+    resetTryingToArm();
+
+#ifdef USE_ACRO_TRAINER
+    pidAcroTrainerInit();
+#endif
+
+    if (isModeActivationConditionPresent(BOXPREARM)) {
+        ENABLE_ARMING_FLAG(WAS_ARMED_WITH_PREARM);
+    }
+    imuQuaternionHeadfreeOffsetSet();
+
+#if defined(USE_DYN_NOTCH_FILTER)
+    resetMaxFFT();
+#endif
+
+    disarmAt = currentTimeUs + armingConfig()->auto_disarm_delay * 1000 * 1000;
+    lastArmingDisabledReason = 0;
+
+#ifdef USE_GPS
+    if (featureIsEnabled(FEATURE_GPS)) {
+        GPS_reset_home_position();
+        canUseGPSHeading = false;
+        if (STATE(GPS_FIX) && gpsSol.numSat >= gpsRescueConfig()->minSats) {
+            beeper(BEEPER_ARMING_GPS_FIX);
+        } else {
+            beeper(BEEPER_ARMING_GPS_NO_FIX);
+        }
+    } else {
+        beeper(BEEPER_ARMING);
+    }
+#else
+    beeper(BEEPER_ARMING);
+#endif
+
+#ifdef USE_PERSISTENT_STATS
+    statsOnArm();
+#endif
+
+#ifdef USE_RUNAWAY_TAKEOFF
+    runawayTakeoffDeactivateUs = 0;
+    runawayTakeoffAccumulatedUs = 0;
+    runawayTakeoffTriggerUs = 0;
+#endif
+
+    return ARMING_FLAG(ARMED);
 }
 
 // Automatic ACC Offset Calibration
@@ -1034,6 +1127,7 @@ void processRxModes(timeUs_t currentTimeUs)
 
     bool canUseHorizonMode = true;
     if ((IS_RC_MODE_ACTIVE(BOXANGLE)
+        || autonomousModeShouldForceHover()
         || failsafeIsActive()
 #ifdef USE_ALTITUDE_HOLD
         || FLIGHT_MODE(ALT_HOLD_MODE)
@@ -1108,6 +1202,10 @@ void processRxModes(timeUs_t currentTimeUs)
     }
 #endif
 
+#if defined(USE_ALTITUDE_HOLD) || defined(USE_POSITION_HOLD)
+    const bool autonomousHoverReady = wasThrottleRaised() || autonomousModeShouldForceHover();
+#endif
+
 #ifdef USE_ALTITUDE_HOLD
     // only if armed; can coexist with position hold
     if (ARMING_FLAG(ARMED)
@@ -1115,13 +1213,13 @@ void processRxModes(timeUs_t currentTimeUs)
         && !FLIGHT_MODE(GPS_RESCUE_MODE)
         // and either the alt_hold switch is activated, or are in failsafe landing mode,
         // or an autopilot mission needs altitude control
-        && (IS_RC_MODE_ACTIVE(BOXALTHOLD) || failsafeIsActive() || FLIGHT_MODE(AUTOPILOT_MODE))
+        && (IS_RC_MODE_ACTIVE(BOXALTHOLD) || autonomousModeShouldForceHover() || failsafeIsActive() || FLIGHT_MODE(AUTOPILOT_MODE))
         // and we have Acc for self-levelling
         && sensors(SENSOR_ACC)
         // and we have altitude data
         && isAltitudeAvailable()
         // but not until throttle is raised
-        && wasThrottleRaised()) {
+        && autonomousHoverReady) {
         if (!FLIGHT_MODE(ALT_HOLD_MODE)) {
             ENABLE_FLIGHT_MODE(ALT_HOLD_MODE);
         }
@@ -1137,11 +1235,11 @@ void processRxModes(timeUs_t currentTimeUs)
         && !FLIGHT_MODE(GPS_RESCUE_MODE)
         // and either the pos_hold switch is activated, or are in failsafe landing mode,
         // or an autopilot mission needs the position controller
-        && (IS_RC_MODE_ACTIVE(BOXPOSHOLD) || failsafeIsActive() || FLIGHT_MODE(AUTOPILOT_MODE))
+        && (IS_RC_MODE_ACTIVE(BOXPOSHOLD) || autonomousModeShouldForceHover() || failsafeIsActive() || FLIGHT_MODE(AUTOPILOT_MODE))
         // and we have Acc for self-levelling
         && sensors(SENSOR_ACC)
         // but not until throttle is raised
-        && wasThrottleRaised()) {
+        && autonomousHoverReady) {
         if (!FLIGHT_MODE(POS_HOLD_MODE)) {
             ENABLE_FLIGHT_MODE(POS_HOLD_MODE);
         }

@@ -42,6 +42,7 @@
 
 #include "pg/autopilot.h"
 #include "autopilot.h"
+#include "flight/autonomous_mode.h"
 #include "flight/position_nav.h"
 
 #ifdef USE_POSITION_HOLD
@@ -798,6 +799,10 @@ bool isBelowLandingAltitude(void)
 
 float getAutopilotThrottle(void)
 {
+    if (autonomousModeHasEmergencyThrottleOverride()) {
+        return autonomousModeGetEmergencyThrottle();
+    }
+
     return throttleOut;
 }
 

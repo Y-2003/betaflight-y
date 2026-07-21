@@ -41,6 +41,7 @@
 #include "fc/runtime_config.h"
 
 #include "flight/failsafe.h"
+#include "flight/autonomous_mode.h"
 #include "flight/flight_plan_nav.h"
 
 #include "io/beeper.h"
@@ -296,6 +297,14 @@ FAST_CODE_NOINLINE void failsafeUpdateState(void)
     if (IS_RC_MODE_ACTIVE(BOXFAILSAFE) && (failsafeConfig()->failsafe_switch_mode == FAILSAFE_SWITCH_MODE_STAGE2)) {
         // Force immediate stage 2 responses if mode is failsafe stage2 to emulate immediate loss of signal without waiting
         receivingRxData = false;
+    }
+
+    if (!receivingRxData && autonomousModeShouldBypassRxLossFailsafe()) {
+        failsafeState.active = false;
+        failsafeState.phase = FAILSAFE_IDLE;
+        DISABLE_FLIGHT_MODE(FAILSAFE_MODE);
+        DEBUG_SET(DEBUG_FAILSAFE, 3, failsafeState.phase);
+        return;
     }
 
     // Beep RX lost whenever no RC data is received outside bench environment
