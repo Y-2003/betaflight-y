@@ -53,11 +53,33 @@ typedef struct {
 
 altHoldState_t altHold;
 
+static bool forcedTargetAltitudeValid;
+static float forcedTargetAltitudeCm;
+
 static void altHoldReset(void)
 {
     resetAltitudeControl();
-    altHold.targetAltitudeCm = getAltitudeCmControl();
+    altHold.targetAltitudeCm = forcedTargetAltitudeValid ?
+        forcedTargetAltitudeCm :
+        getAltitudeCmControl();
     altHold.targetVelocity = 0.0f;
+}
+
+void setAltitudeHoldTarget(float targetAltitudeCm)
+{
+    const bool targetChanged = !forcedTargetAltitudeValid || fabsf(forcedTargetAltitudeCm - targetAltitudeCm) > 0.5f;
+    forcedTargetAltitudeValid = true;
+    forcedTargetAltitudeCm = targetAltitudeCm;
+    altHold.targetAltitudeCm = targetAltitudeCm;
+    altHold.targetVelocity = 0.0f;
+    if (targetChanged) {
+        resetAltitudeControl();
+    }
+}
+
+void clearAltitudeHoldTarget(void)
+{
+    forcedTargetAltitudeValid = false;
 }
 
 void altHoldInit(void)

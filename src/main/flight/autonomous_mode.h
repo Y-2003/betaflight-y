@@ -13,6 +13,7 @@ typedef enum {
     AUTONOMOUS_MODE_WAIT_RELEASE,     // 等待释放
     AUTONOMOUS_MODE_CONFIRM_RELEASE,  // 确认释放
     AUTONOMOUS_MODE_AUTO_ARM,          // 空中自动解锁
+    AUTONOMOUS_MODE_LEVEL_RECOVERY,    // 解锁后快速调平
     AUTONOMOUS_MODE_EMERGENCY_HOVER,   // 紧急悬停恢复
     AUTONOMOUS_MODE_HOVER_ACTIVE,      // 普通悬停已接管
     AUTONOMOUS_MODE_ABORTED           // 解锁终止
@@ -36,9 +37,15 @@ void autonomousModeUpdate(timeUs_t currentTimeUs);
 autonomousModeState_e autonomousModeGetState(void);
 bool autonomousModeShouldHoldArmed(void);
 bool autonomousModeShouldForceHover(void);
+bool autonomousModeShouldForcePositionHold(void);
 bool autonomousModeOwnsFlightControl(void);
+bool autonomousModeShouldSuppressRunawayTakeoff(void);
 bool autonomousModeShouldBypassRxLossFailsafe(void);
 uint8_t autonomousModeGetAttemptCount(void);
 float autonomousModeGetReleaseVelocityDownMps(void);
 bool autonomousModeHasEmergencyThrottleOverride(void);
 float autonomousModeGetEmergencyThrottle(void);
+bool autonomousModeIsHoverStable(void);
+void autonomousModeNotifyExternalNavigationActive(void);
+bool autonomousModeGetHorizontalVelocityAngleTarget(int axis, float *angleTargetDeg);
+bool autonomousModeGetAttitudeRateSetpoint(int axis, float *rateSetpointDps);

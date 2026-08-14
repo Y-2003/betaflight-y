@@ -46,6 +46,7 @@
 #include "fc/runtime_config.h"
 
 #include "flight/autopilot.h"
+#include "flight/autonomous_mode.h"
 #include "flight/gps_rescue.h"
 #include "flight/imu.h"
 #include "flight/mixer.h"
@@ -602,6 +603,12 @@ STATIC_UNIT_TESTED FAST_CODE_NOINLINE float pidLevel(int axis, const pidProfile_
         angleLimit = fminf((float)autopilotConfig()->maxAngle, angleLimit);
     }
 #endif
+
+    float autonomousAngleTargetDeg;
+    if (autonomousModeGetHorizontalVelocityAngleTarget(axis, &autonomousAngleTargetDeg)) {
+        angleTarget = autonomousAngleTargetDeg;
+        angleFeedforward = 0.0f;
+    }
 
     angleTarget = constrainf(angleTarget, -angleLimit, angleLimit);
 
@@ -1199,6 +1206,11 @@ void FAST_CODE pidController(const pidProfile_t *pidProfile, timeUs_t currentTim
             if (levelMode == LEVEL_MODE_RP || (levelMode == LEVEL_MODE_R && axis == FD_ROLL)) {
                 pidRuntime.axisInAngleMode[axis] = true;
                 currentPidSetpoint = pidLevel(axis, pidProfile, angleTrim, currentPidSetpoint, horizonLevelStrength);
+
+                float autonomousRateSetpointDps;
+                if (autonomousModeGetAttitudeRateSetpoint(axis, &autonomousRateSetpointDps)) {
+                    currentPidSetpoint = autonomousRateSetpointDps;
+                }
             }
         } else { // yaw axis only
             if (levelMode == LEVEL_MODE_RP) {
@@ -1214,6 +1226,10 @@ void FAST_CODE pidController(const pidProfile_t *pidProfile, timeUs_t currentTim
                     currentPidSetpoint *= cos_approx(DEGREES_TO_RADIANS(maxAngleTargetAbs));
                     DEBUG_SET(DEBUG_ANGLE_TARGET, 2, currentPidSetpoint); // yaw setpoint after attenuation
                 }
+            }
+            float autonomousRateSetpointDps;
+            if (autonomousModeGetAttitudeRateSetpoint(axis, &autonomousRateSetpointDps)) {
+                currentPidSetpoint = autonomousRateSetpointDps;
             }
         }
 #endif

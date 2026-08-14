@@ -61,6 +61,7 @@ static float controlAltitudeCm = 0.0f;
 static float controlAltitudeDerivative = 0.0f;
 #if defined(USE_BARO) || defined(USE_GPS) || defined(USE_RANGEFINDER)
 static bool wasArmed = false;
+static bool preserveAltitudeStateOnNextArm = false;
 #endif
 #ifdef USE_VARIO
 static int16_t estimatedVario = 0;
@@ -90,9 +91,24 @@ void positionInit(void)
     positionResetAltitudeState();
 #if defined(USE_BARO) || defined(USE_GPS) || defined(USE_RANGEFINDER)
     wasArmed = ARMING_FLAG(ARMED);
+    preserveAltitudeStateOnNextArm = false;
 #endif
 
     positionEstimatorInit();
+}
+
+void positionPreserveAltitudeStateOnNextArm(void)
+{
+#if defined(USE_BARO) || defined(USE_GPS) || defined(USE_RANGEFINDER)
+    preserveAltitudeStateOnNextArm = true;
+#endif
+}
+
+void positionCancelAltitudeStatePreservation(void)
+{
+#if defined(USE_BARO) || defined(USE_GPS) || defined(USE_RANGEFINDER)
+    preserveAltitudeStateOnNextArm = false;
+#endif
 }
 
 PG_REGISTER_WITH_RESET_TEMPLATE(positionConfig_t, positionConfig, PG_POSITION, 7);
@@ -112,8 +128,12 @@ void calculateEstimatedAltitude(void)
 
 #if defined(USE_BARO) || defined(USE_GPS) || defined(USE_RANGEFINDER)
     if (isArmed != wasArmed) {
-        positionEstimatorResetZ();
-        positionResetAltitudeState();
+        const bool preserveState = isArmed && preserveAltitudeStateOnNextArm;
+        preserveAltitudeStateOnNextArm = false;
+        if (!preserveState) {
+            positionEstimatorResetZ();
+            positionResetAltitudeState();
+        }
         wasArmed = isArmed;
     }
 #endif

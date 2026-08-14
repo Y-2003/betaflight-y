@@ -22,6 +22,9 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include "platform.h"
 
@@ -55,6 +58,10 @@
 #include "sensors/opticalflow.h"
 #endif
 
+
+#ifdef USE_VIRTUAL_GPS
+#include "io/gps_virtual.h"
+#endif
 #ifdef USE_GPS
 #include "io/gps.h"
 #endif
@@ -180,6 +187,18 @@ static positionKalman_t kfUp;
 
 static positionEstimate3d_t estimate;
 
+
+#if ENABLE_SIMULATOR
+static bool positionZDiagLogEnabled(void)
+{
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *value = getenv("SITL_Z_DIAG_LOG");
+        enabled = value && value[0] && strcmp(value, "0") != 0;
+    }
+    return enabled != 0;
+}
+#endif
 static bool xyEnabled = false;
 static float qaccelXY = Q_ACCEL_XY; // value to use for QAccel
 
@@ -409,6 +428,8 @@ static void feedGPSMeasurements(timeUs_t nowUs)
 
         const float gpsRelativeAltCm = gpsSol.llh.altCm - gpsAltOffsetCm;
         kalmanUpdatePosition(&kfUp, gpsRelativeAltCm, gpsAltR);
+        const float gpsVelR = gpsR(R_GPS_VEL_BASE, altDop);
+        kalmanUpdateVelocity(&kfUp, -(float)gpsSol.velned.velD, gpsVelR);
         lastZMeasurementUs = nowUs;
 
         zCal[CAL_Z_GPS].rawReading = gpsSol.llh.altCm;
@@ -591,6 +612,15 @@ void positionEstimatorUpdate(void)
     const timeUs_t nowUs = micros();
     const float dt = HZ_TO_INTERVAL(TASK_ALTITUDE_RATE_HZ);
 
+#if ENABLE_SIMULATOR
+    const bool zDiagEnabled = positionZDiagLogEnabled();
+    const float zDiagPrePosition = kalmanGetPosition(&kfUp);
+    const float zDiagPreVelocity = kalmanGetVelocity(&kfUp);
+#ifdef USE_GPS
+    const uint16_t zDiagGpsStampBefore = gpsStamp;
+#endif
+#endif
+
     const bool wantXY = positionEstimatorWantXYFusion();
     if (wantXY != xyEnabled) {
         positionEstimatorEnableXY(wantXY);
@@ -605,6 +635,11 @@ void positionEstimatorUpdate(void)
     // and incoming baro/rangefinder updates remain responsive.
     kalmanPredict(&kfUp, dt, ARMING_FLAG(ARMED) ? accelUp : 0.0f);
 
+#if ENABLE_SIMULATOR
+    const float zDiagPredictedPosition = kalmanGetPosition(&kfUp);
+    const float zDiagPredictedVelocity = kalmanGetVelocity(&kfUp);
+#endif
+
     // XY axes: only when a consumer is active
     if (xyEnabled && ARMING_FLAG(ARMED)) {
         kalmanPredict(&kfEast, dt, accelEast);
@@ -613,7 +648,19 @@ void positionEstimatorUpdate(void)
 
     // Feed sensor measurements (order does not matter)
     feedGPSMeasurements(nowUs);
+
+#if ENABLE_SIMULATOR
+    const float zDiagAfterGpsPosition = kalmanGetPosition(&kfUp);
+    const float zDiagAfterGpsVelocity = kalmanGetVelocity(&kfUp);
+#endif
+
     feedBaroMeasurements(nowUs);
+
+#if ENABLE_SIMULATOR
+    const float zDiagAfterBaroPosition = kalmanGetPosition(&kfUp);
+    const float zDiagAfterBaroVelocity = kalmanGetVelocity(&kfUp);
+#endif
+
     feedRangefinderMeasurements(nowUs);
     feedOpticalFlowMeasurements(nowUs);
 
@@ -644,6 +691,56 @@ void positionEstimatorUpdate(void)
     const float xyVar = (kalmanGetPositionVariance(&kfEast) + kalmanGetPositionVariance(&kfNorth)) * 0.5f;
     estimate.trustXY = 1.0f / (1.0f + xyVar / 10000.0f);
     estimate.trustZ = 1.0f / (1.0f + kalmanGetPositionVariance(&kfUp) / 10000.0f);
+
+#if ENABLE_SIMULATOR
+    if (zDiagEnabled) {
+        int gpsNew = 0;
+        uint32_t gpsTimeMs = 0;
+        int32_t gpsAltitudeCm = 0;
+        int gpsVelDownCmS = 0;
+        uint32_t virtualGpsSequence = 0;
+        float baroAltitudeCm = 0.0f;
+        float baroRelativeAltitudeCm = 0.0f;
+
+#ifdef USE_GPS
+        gpsNew = gpsStamp != zDiagGpsStampBefore;
+        gpsTimeMs = gpsSol.time;
+        gpsAltitudeCm = gpsSol.llh.altCm;
+        gpsVelDownCmS = gpsSol.velned.velD;
+#endif
+#ifdef USE_VIRTUAL_GPS
+        virtualGpsSequence = getVirtualGPSUpdateCount();
+#endif
+#ifdef USE_BARO
+        baroAltitudeCm = getBaroAltitude();
+        baroRelativeAltitudeCm = baroAltitudeCm - baroAltOffsetCm;
+#endif
+
+        printf(
+            "POSITION_Z_DIAG t_us=%u armed=%d gps_new=%d gps_time_ms=%u virtual_seq=%u gps_alt_cm=%d gps_velD_cmps=%d baro_alt_cm=%.3f baro_rel_cm=%.3f accel_up_cmss=%.3f kf_pre_z_cm=%.3f kf_pre_v_cmps=%.3f kf_pred_z_cm=%.3f kf_pred_v_cmps=%.3f kf_gps_z_cm=%.3f kf_gps_v_cmps=%.3f kf_baro_z_cm=%.3f kf_baro_v_cmps=%.3f kf_out_z_cm=%.3f kf_out_v_cmps=%.3f\n",
+            (unsigned int)nowUs,
+            ARMING_FLAG(ARMED) ? 1 : 0,
+            gpsNew,
+            (unsigned int)gpsTimeMs,
+            (unsigned int)virtualGpsSequence,
+            (int)gpsAltitudeCm,
+            gpsVelDownCmS,
+            (double)baroAltitudeCm,
+            (double)baroRelativeAltitudeCm,
+            (double)accelUp,
+            (double)zDiagPrePosition,
+            (double)zDiagPreVelocity,
+            (double)zDiagPredictedPosition,
+            (double)zDiagPredictedVelocity,
+            (double)zDiagAfterGpsPosition,
+            (double)zDiagAfterGpsVelocity,
+            (double)zDiagAfterBaroPosition,
+            (double)zDiagAfterBaroVelocity,
+            (double)estimate.position.v[ENU_U],
+            (double)estimate.velocity.v[ENU_U]);
+        fflush(stdout);
+    }
+#endif
 }
 
 const positionEstimate3d_t *positionEstimatorGetEstimate(void)

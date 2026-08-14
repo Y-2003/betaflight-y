@@ -29,6 +29,8 @@
 void altHoldInit(void);
 void updateAltHold(timeUs_t currentTimeUs);
 bool isAltHoldActive(void);
+void setAltitudeHoldTarget(float targetAltitudeCm);
+void clearAltitudeHoldTarget(void);
 
 #endif // USE_ALTITUDE_HOLD
 #endif // !USE_WING

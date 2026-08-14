@@ -124,9 +124,13 @@ TEST_F(PositionEstimatorTest, RangefinderPreferFallsBackAndRecovers)
 
     // Rangefinder unavailable: fallback should use baro/GPS updates.
     rfHealthy = false;
-    baroAltCm = 150.0f;
-    gpsSol.llh.altCm = 150.0f;
-    stepEstimator(40);
+    gpsSol.velned.velD = -125;
+    for (unsigned i = 1; i <= 40; i++) {
+        baroAltCm = 100.0f + 1.25f * i;
+        gpsSol.llh.altCm = lrintf(baroAltCm);
+        stepEstimator();
+    }
+    gpsSol.velned.velD = 0;
     const float fallbackAltitude = positionEstimatorGetAltitudeCm();
     EXPECT_GT(fallbackAltitude, baseline + 10.0f);
 
@@ -139,6 +143,18 @@ TEST_F(PositionEstimatorTest, RangefinderPreferFallsBackAndRecovers)
     // In RANGEFINDER_PREFER, recovered altitude should be pulled down toward RF value.
     EXPECT_LT(recoveredAltitude, fallbackAltitude - 5.0f);
     EXPECT_TRUE(positionEstimatorIsValidZ());
+}
+
+TEST_F(PositionEstimatorTest, GPSDownVelocityProducesNegativeUpVelocityWhileDisarmed)
+{
+    armingFlags = 0;
+    positionConfigMutable()->altitude_source = ALTITUDE_SOURCE_GPS_ONLY;
+    gpsSol.velned.velD = 400;
+    positionEstimatorInit();
+
+    stepEstimator();
+
+    EXPECT_LT(positionEstimatorGetAltitudeDerivative(), -300.0f);
 }
 
 // Regression test: GPS_distance2d must be called as (arm, current) so that a craft
@@ -244,4 +260,3 @@ TEST_F(PositionEstimatorTest, EastThrustProducesPositiveEastVelocity)
     // velocity is ENU; index by ENU_E so "East" is explicit rather than ".x".
     EXPECT_GT(positionEstimatorGetEstimate()->velocity.v[ENU_E], 0.0f);
 }
-

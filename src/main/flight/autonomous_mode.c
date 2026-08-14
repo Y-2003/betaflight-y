@@ -2,11 +2,15 @@
 #include <stdbool.h>                // 提供bool类型
 #include <stdint.h>                 // 提供uint8_t、uint32_t等类型
 #include <stdio.h>                  // SITL测试阶段用于终端打印
+#include <stdlib.h>                 // getenv() for SITL diagnostics
+#include <string.h>                 // strcmp() for SITL diagnostics
 
 #include "platform.h"               // Betaflight平台相关基础定义
 
 #include "common/time.h"
-#include "flight/position.h"            // micros()、millis()、cmpTimeUs()
+#include "common/maths.h"
+#include "flight/position.h"            // getAltitudeCmControl()、cmpTimeUs()
+#include "drivers/time.h"              // micros()
 
 #include "build/debug.h"            // SITL测试阶段用于在App/黑盒中显示成功标志
 
@@ -16,6 +20,8 @@
 #include "fc/runtime_config.h"       // ARMING_FLAG、STATE等运行状态
 #include "fc/rc_controls.h"
 #include "flight/failsafe.h"
+#include "flight/imu.h"
+#include "flight/alt_hold.h"
 #include "rx/rx.h"
 
 #include "io/gps.h"                  // gpsSol、gpsData等GPS数据
@@ -62,16 +68,38 @@
 #define AUTONOMOUS_MODE_SUCCESS_MARKER            12345
 
 #define AUTONOMOUS_MODE_SETTLE_CONFIRM_US        120000
-#define AUTONOMOUS_MODE_MIN_RECOVERY_US          250000
-#define AUTONOMOUS_MODE_HOVER_THROTTLE           0.34f
-#define AUTONOMOUS_MODE_MIN_THROTTLE             0.18f
-#define AUTONOMOUS_MODE_MAX_THROTTLE             0.94f
+#define AUTONOMOUS_MODE_MIN_RECOVERY_US          100000
+#define AUTONOMOUS_MODE_LEVEL_RECOVERY_MIN_US     100000
+#define AUTONOMOUS_MODE_LEVEL_RECOVERY_TIMEOUT_US 800000
+#define AUTONOMOUS_MODE_LEVEL_RECOVERY_READY_DEG 5.0f
+#define AUTONOMOUS_MODE_LEVEL_RECOVERY_GUARD_DEG 12.0f
+#define AUTONOMOUS_MODE_LEVEL_RATE_P_DPS_PER_DEG 45.0f
+#define AUTONOMOUS_MODE_LEVEL_RATE_LIMIT_DPS     720.0f
+#define AUTONOMOUS_MODE_YAW_HOLD_P_DPS_PER_DEG   8.0f
+#define AUTONOMOUS_MODE_YAW_HOLD_LIMIT_DPS       180.0f
+
+/*
+ * MARK5 DC O4 Pro / SPEEDX2 2107.5 1960KV / Gemfan 5136-3 / 6S 1400mAh
+ * first-pass aircraft parameters. Keep these together so real flight test data
+ * can replace the estimates without rewriting the recovery controller.
+ */
+#define AUTONOMOUS_AIRCRAFT_MASS_KG                 0.690f
+#define AUTONOMOUS_AIRCRAFT_DIAGONAL_M              0.230f
+#define AUTONOMOUS_AIRCRAFT_PROP_DIAMETER_IN        5.15f
+#define AUTONOMOUS_AIRCRAFT_EST_MAX_THRUST_TO_WEIGHT 9.0f
+#define AUTONOMOUS_AIRCRAFT_HOVER_THROTTLE          0.30f
+#define AUTONOMOUS_AIRCRAFT_MIN_THROTTLE            0.18f
+#define AUTONOMOUS_AIRCRAFT_ATTITUDE_MIN_THROTTLE   0.04f
+#define AUTONOMOUS_AIRCRAFT_CONVERGENCE_MIN_THROTTLE 0.00f
+#define AUTONOMOUS_AIRCRAFT_MAX_RECOVERY_THROTTLE   0.65f
+#define AUTONOMOUS_AIRCRAFT_LEVEL_RECOVERY_TWR      1.25f
+#define AUTONOMOUS_AIRCRAFT_BRAKE_TWR               2.70f
+
 #define AUTONOMOUS_MODE_ALT_P_PER_M              0.0f
 #define AUTONOMOUS_MODE_DESCENT_D_PER_MPS        0.58f
 #define AUTONOMOUS_MODE_CLIMB_D_PER_MPS          0.70f
 #define AUTONOMOUS_MODE_CEILING_MARGIN_CM        5.0f
 #define AUTONOMOUS_MODE_CEILING_LOOKAHEAD_S      0.0f
-#define AUTONOMOUS_MODE_BRAKE_THROTTLE           0.90f
 #define AUTONOMOUS_MODE_BRAKE_DESCENT_MPS        0.45f
 #define AUTONOMOUS_MODE_DESCENT_SEEN_MPS         0.30f
 #define AUTONOMOUS_MODE_DROP_ASSIST_START_M       0.05f
@@ -79,14 +107,29 @@
 #define AUTONOMOUS_MODE_DROP_ASSIST_MAX_M         0.30f
 #define AUTONOMOUS_MODE_DROP_ASSIST_P_PER_M       0.80f
 #define AUTONOMOUS_MODE_HOLD_TARGET_BIAS_CM       2.0f
-#define AUTONOMOUS_MODE_HOLD_HOVER_THROTTLE       0.34f
 #define AUTONOMOUS_MODE_HOLD_ASSIST_START_M       0.02f
 #define AUTONOMOUS_MODE_HOLD_ASSIST_BRAKE_M       0.08f
 #define AUTONOMOUS_MODE_HOLD_ASSIST_MAX_M         0.16f
 #define AUTONOMOUS_MODE_HOLD_ASSIST_P_PER_M       1.10f
+#define AUTONOMOUS_MODE_HOLD_DESCENT_P_PER_M      0.90f
 #define AUTONOMOUS_MODE_HOLD_CLIMB_D_PER_MPS      1.10f
+#define AUTONOMOUS_MODE_HOLD_DESCENT_BRAKE_WINDOW_M 0.15f
 #define AUTONOMOUS_MODE_SETTLE_ALT_ERROR_CM      0.0f
 #define AUTONOMOUS_MODE_SETTLE_VEL_CM_S          12.0f
+#define AUTONOMOUS_MODE_BRAKE_FAST_THROTTLE      0.75f
+#define AUTONOMOUS_MODE_BRAKE_SETTLE_CONFIRM_US   40000
+#define AUTONOMOUS_MODE_BRAKE_EXIT_MPS           1.0f
+#define AUTONOMOUS_MODE_BRAKE_START_MPS          0.30f
+#define AUTONOMOUS_MODE_BRAKE_START_DROP_M       0.05f
+#define AUTONOMOUS_MODE_BRAKE_FULL_DROP_M        0.80f
+#define AUTONOMOUS_MODE_BRAKE_TILT_DEG           5.0f
+#define AUTONOMOUS_MODE_CAPTURE_CONFIRM_US       20000
+#define AUTONOMOUS_MODE_CAPTURE_DESCENT_MARGIN_MPS 0.05f
+#define AUTONOMOUS_MODE_CAPTURE_MAX_CLIMB_MPS    0.50f
+#define AUTONOMOUS_MODE_HOVER_STABLE_CONFIRM_US  200000
+#define AUTONOMOUS_MODE_HOVER_STABLE_TILT_DEG    5.0f
+#define AUTONOMOUS_MODE_HOVER_STABLE_ALT_ERROR_CM 10.0f
+#define AUTONOMOUS_MODE_HOVER_STABLE_VEL_CM_S    20.0f
 
 /*
  * 保存一帧释放前GPS速度数据。
@@ -122,6 +165,12 @@ static timeUs_t armDeadlineAtUs;            // 最晚允许提交解锁请求的
 static timeUs_t nextAttemptAtUs;            // 下一次允许申请解锁的时刻
 static timeUs_t emergencyHoverStartedAtUs;  // 紧急悬停恢复开始时刻
 static timeUs_t emergencyHoverSettledStartedAtUs; // 紧急恢复稳定计时起点
+static timeUs_t levelRecoveryStartedAtUs;   // 解锁后快速调平开始时刻
+static timeUs_t emergencyHoverCaptureStartedAtUs; // captured条件连续成立计时起点
+static timeUs_t emergencyHoverStableStartedAtUs;  // 完全悬停稳定计时起点
+static timeUs_t emergencyHoverBrakeSettledStartedAtUs; // 急停完成计时起点
+static float emergencyHoverEstimatedStopAltitudeCm; // 模型估计的停点高度
+static bool emergencyHoverEstimatedStopAltitudeValid; // 停点估计是否有效
 
 static uint8_t attemptCount;                 // 当前已经申请解锁的次数
 
@@ -131,21 +180,196 @@ static autonomousReleaseInitialCondition_t releaseInitialCondition; // 后续非
 static autonomousMissionPhase_e missionPhase; // 后续STM32路径规划任务阶段预留
 
 static float releaseVelocityDownMps;         // 最终用于计算的释放向下初速度
+static float releaseYawDeg;                 // 释放瞬间冻结的偏航角，单位deg
+static bool releaseYawValid;                // 是否已冻结释放偏航角
 
 static bool successMarkerLatched;             // 自动解锁成功标志，只锁存一次
 static bool hoverRequested;                    // 解锁成功后请求自动悬停
 static bool emergencyHoverActive;            // 紧急悬停恢复阶段是否激活
 static float emergencyHoverThrottle;        // 紧急悬停阶段当前强制油门
 static float emergencyHoverTargetAltitudeCm; // 紧急恢复目标高度
+static float releaseControlAltitudeCm;       // 释放确认时控制高度坐标系的局部基准
+static float emergencyHoverLowestLocalAltitudeCm; // 释放后恢复过程中的最低局部高度
 static float releaseAltitudeCm;              // 释放确认时冻结的高度，用作紧急恢复上限
 static bool releaseAltitudeValid;            // 释放高度是否可用
 static bool emergencyHoverAltitudeValid;     // 紧急恢复高度闭环是否可用
 static bool emergencyHoverDescentSeen;       // 必须先检测到真实下落，才允许判定刹停完成
-static bool emergencyHoverStopCaptured;      // 首次刹住下降后，把当前位置作为新的悬停高度
+static bool emergencyHoverStopCaptured;      // 首次刹住下降后，锁定后续悬停目标高度
+static bool emergencyHoverStable;            // 姿态/高度/速度连续稳定后才允许外部任务接管
+static bool emergencyHoverBrakeSettled;       // 急停脉冲已压到阈值，可切换到capture
+static bool brakePulseActive;                // 姿态允许后的快速刹停脉冲是否正在输出
+static bool emergencyHoverBrakePulseSeen;    // 必须实际输出过刹停脉冲，才允许进入captured
+static float previousDescentVelocityMps;     // captured确认期间用于检测下降速度是否继续增大
 static bool autonomousControlAccepted;        // 外部指令已进入自主模式后的锁存
 static bool autonomousExitLatched;            // 强制退出后等待外部模式指令复位
 
 static void changeState(autonomousModeState_e newState, timeUs_t nowUs);
+static bool autonomousModeCommandActive(void);
+static bool autonomousReleaseCommandActive(void);
+
+#if ENABLE_SIMULATOR
+static bool autonomousDiagLogEnabled(void)
+{
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *value = getenv("AUTONOMOUS_DIAG_LOG");
+        enabled = value && value[0] && strcmp(value, "0") != 0;
+    }
+    return enabled != 0;
+}
+
+static bool autonomousZDiagLogEnabled(void)
+{
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *value = getenv("SITL_Z_DIAG_LOG");
+        enabled = value && value[0] && strcmp(value, "0") != 0;
+    }
+    return enabled != 0;
+}
+#endif
+
+static void autonomousPrintZDiag(const timeUs_t nowUs)
+{
+#if ENABLE_SIMULATOR && defined(USE_GPS)
+    static timeUs_t nextPrintAtUs = 0;
+
+    if (!autonomousZDiagLogEnabled() ||
+        state < AUTONOMOUS_MODE_CONFIRM_RELEASE ||
+        state > AUTONOMOUS_MODE_HOVER_ACTIVE ||
+        (nextPrintAtUs != 0 && cmpTimeUs(nowUs, nextPrintAtUs) < 0)) {
+        return;
+    }
+
+    printf(
+        "AUTONOMOUS_Z_DIAG t_us=%u state=%d armed=%d alt_valid=%d ctrl_alt_cm=%.3f ctrl_v_cmps=%.3f gps_time_ms=%u gps_alt_cm=%d gps_velD_cmps=%d throttle=%.3f captured=%d stable=%d pulse=%d brake_settled=%d\n",
+        (unsigned int)nowUs,
+        (int)state,
+        ARMING_FLAG(ARMED) ? 1 : 0,
+        isAltitudeAvailable() ? 1 : 0,
+        (double)getAltitudeCmControl(),
+        (double)getAltitudeDerivativeControl(),
+        (unsigned int)gpsSol.time,
+        (int)gpsSol.llh.altCm,
+        (int)gpsSol.velned.velD,
+        (double)emergencyHoverThrottle,
+        emergencyHoverStopCaptured ? 1 : 0,
+        emergencyHoverStable ? 1 : 0,
+        brakePulseActive ? 1 : 0,
+        emergencyHoverBrakeSettled ? 1 : 0);
+    fflush(stdout);
+    nextPrintAtUs = nowUs + 10000;
+#else
+    UNUSED(nowUs);
+#endif
+}
+
+static void autonomousPrintDiag(const timeUs_t nowUs, const char *event)
+{
+#if ENABLE_SIMULATOR
+    static timeUs_t nextPrintAtUs = 0;
+    static autonomousModeState_e lastState = AUTONOMOUS_MODE_DISABLED;
+    static armingDisableFlags_e lastFlags = 0;
+    static bool lastArmed = false;
+
+    if (!autonomousDiagLogEnabled()) {
+        return;
+    }
+
+    const armingDisableFlags_e flags = getArmingDisableFlags();
+    const bool armed = ARMING_FLAG(ARMED);
+    const bool changed = state != lastState || flags != lastFlags || armed != lastArmed;
+    if (!changed && cmpTimeUs(nowUs, nextPrintAtUs) < 0) {
+        return;
+    }
+
+    printf("AUTONOMOUS_DIAG t_us=%u event=%s state=%d armed=%d flags=0x%08x attempts=%u acc=%.3f cmd=%d rel=%d deadline=%u next=%u\n",
+        (unsigned int)nowUs,
+        event,
+        (int)state,
+        armed ? 1 : 0,
+        (unsigned int)flags,
+        (unsigned int)attemptCount,
+        (double)acc.accMagnitude,
+        autonomousModeCommandActive() ? 1 : 0,
+        autonomousReleaseCommandActive() ? 1 : 0,
+        (unsigned int)armDeadlineAtUs,
+        (unsigned int)nextAttemptAtUs);
+    fflush(stdout);
+
+    lastState = state;
+    lastFlags = flags;
+    lastArmed = armed;
+    nextPrintAtUs = nowUs + 200000;
+#else
+    UNUSED(nowUs);
+    UNUSED(event);
+#endif
+}
+
+static float autonomousAircraftHoverThrottle(void)
+{
+    return AUTONOMOUS_AIRCRAFT_HOVER_THROTTLE;
+}
+
+static float autonomousAircraftMinThrottle(void)
+{
+    return AUTONOMOUS_AIRCRAFT_MIN_THROTTLE;
+}
+
+static float autonomousAircraftAttitudeMinThrottle(void)
+{
+    return AUTONOMOUS_AIRCRAFT_ATTITUDE_MIN_THROTTLE;
+}
+
+static float autonomousAircraftMaxRecoveryThrottle(void)
+{
+    return AUTONOMOUS_AIRCRAFT_MAX_RECOVERY_THROTTLE;
+}
+
+static float autonomousAircraftConvergenceMinThrottle(void)
+{
+    return AUTONOMOUS_AIRCRAFT_CONVERGENCE_MIN_THROTTLE;
+}
+
+static float autonomousModeSmoothStep01(const float value)
+{
+    const float x = constrainf(value, 0.0f, 1.0f);
+    return x * x * (3.0f - 2.0f * x);
+}
+
+static float autonomousAircraftThrottleForTwr(const float thrustToWeight)
+{
+    return constrainf(
+        autonomousAircraftHoverThrottle() * sqrtf(fmaxf(thrustToWeight, 0.0f)),
+        autonomousAircraftMinThrottle(),
+        autonomousAircraftMaxRecoveryThrottle()
+    );
+}
+
+static float autonomousAircraftLevelRecoveryThrottle(void)
+{
+    return autonomousAircraftThrottleForTwr(AUTONOMOUS_AIRCRAFT_LEVEL_RECOVERY_TWR);
+}
+
+static float autonomousEstimateBrakeDecelerationMps2(void)
+{
+    return fmaxf(
+        (AUTONOMOUS_AIRCRAFT_BRAKE_TWR - 1.0f) * DROP_GRAVITY_MPS2,
+        DROP_GRAVITY_MPS2 * 0.5f
+    );
+}
+
+static float autonomousEstimateStopAltitudeCm(const float currentAltitudeCm, const float descentVelocityMps)
+{
+    if (descentVelocityMps <= 0.0f) {
+        return currentAltitudeCm;
+    }
+
+    const float brakeDecelerationMps2 = autonomousEstimateBrakeDecelerationMps2();
+    const float stopDistanceM = (descentVelocityMps * descentVelocityMps) / (2.0f * brakeDecelerationMps2);
+    return currentAltitudeCm + stopDistanceM * 100.0f;
+}
 
 static void updateSuccessMarkerDebug(void)
 {
@@ -189,16 +413,61 @@ static void requestEmergencyHover(const timeUs_t nowUs)
     emergencyHoverActive = true;
     emergencyHoverStartedAtUs = nowUs;
     emergencyHoverSettledStartedAtUs = 0;
+    emergencyHoverCaptureStartedAtUs = 0;
+    emergencyHoverStableStartedAtUs = 0;
+    emergencyHoverBrakeSettledStartedAtUs = 0;
+    emergencyHoverEstimatedStopAltitudeCm = 0.0f;
+    emergencyHoverEstimatedStopAltitudeValid = false;
     emergencyHoverAltitudeValid = isAltitudeAvailable();
     emergencyHoverTargetAltitudeCm = (emergencyHoverAltitudeValid && releaseAltitudeValid) ?
         releaseAltitudeCm :
         (emergencyHoverAltitudeValid ? getAltitudeCmControl() : 0.0f);
     emergencyHoverDescentSeen = false;
     emergencyHoverStopCaptured = false;
-    emergencyHoverThrottle = AUTONOMOUS_MODE_HOVER_THROTTLE;
+    emergencyHoverStable = false;
+    emergencyHoverBrakeSettled = false;
+    brakePulseActive = false;
+    emergencyHoverBrakePulseSeen = false;
+    previousDescentVelocityMps = 0.0f;
+    emergencyHoverThrottle = autonomousAircraftHoverThrottle();
+    emergencyHoverLowestLocalAltitudeCm = 0.0f;
     missionPhase = AUTONOMOUS_MISSION_DROP_RECOVERY;
     changeState(AUTONOMOUS_MODE_EMERGENCY_HOVER, nowUs);
     latchSuccessMarker(nowUs);
+}
+
+static float getMaxAbsTiltDeg(void)
+{
+    const float rollDeg = fabsf(attitude.values.roll * 0.1f);
+    const float pitchDeg = fabsf(attitude.values.pitch * 0.1f);
+
+    return fmaxf(rollDeg, pitchDeg);
+}
+
+static void requestLevelRecovery(const timeUs_t nowUs)
+{
+    hoverRequested = true;
+    emergencyHoverActive = true;
+    levelRecoveryStartedAtUs = nowUs;
+    emergencyHoverThrottle = autonomousAircraftLevelRecoveryThrottle();
+    missionPhase = AUTONOMOUS_MISSION_DROP_RECOVERY;
+    changeState(AUTONOMOUS_MODE_LEVEL_RECOVERY, nowUs);
+    latchSuccessMarker(nowUs);
+}
+
+static void updateLevelRecovery(const timeUs_t nowUs)
+{
+    emergencyHoverThrottle = autonomousAircraftLevelRecoveryThrottle();
+
+    const timeDelta_t levelTimeUs = cmpTimeUs(nowUs, levelRecoveryStartedAtUs);
+    if (levelTimeUs >= AUTONOMOUS_MODE_LEVEL_RECOVERY_MIN_US &&
+        getMaxAbsTiltDeg() <= AUTONOMOUS_MODE_LEVEL_RECOVERY_READY_DEG) {
+        requestEmergencyHover(nowUs);
+    } else if (levelTimeUs >= AUTONOMOUS_MODE_LEVEL_RECOVERY_TIMEOUT_US) {
+        setArmingDisabled(ARMING_DISABLED_RUNAWAY_TAKEOFF);
+        disarm(DISARM_REASON_RUNAWAY_TAKEOFF);
+        changeState(AUTONOMOUS_MODE_ABORTED, nowUs);
+    }
 }
 
 /*
@@ -210,6 +479,11 @@ static void changeState(
     const autonomousModeState_e newState,
     const timeUs_t nowUs)
 {
+    if (newState == AUTONOMOUS_MODE_ABORTED) {
+        positionCancelAltitudeStatePreservation();
+    }
+
+#if ENABLE_SIMULATOR
     if (state != newState) {                         // 只有状态变化时才打印
         printf(
             "[AUTONOMOUS_MODE] state %d -> %d, time=%u us\n",
@@ -218,6 +492,11 @@ static void changeState(
             (unsigned int)nowUs                      // 当前仿真时间
         );
     }
+#endif
+
+#if !ENABLE_SIMULATOR
+    UNUSED(nowUs);
+#endif
 
     state = newState;                                // 保存新状态
 }
@@ -341,6 +620,50 @@ static void updateLatestGpsSnapshot(const uint32_t nowMs)
 
     UNUSED(nowMs);                                // 未编译GPS时避免警告
 
+#endif
+}
+
+/*
+ * 将水平速度转换为减速用的姿态目标。
+ */
+bool autonomousModeGetHorizontalVelocityAngleTarget(const int axis, float *angleTargetDeg)
+{
+#if defined(USE_GPS)
+    if (!angleTargetDeg || (axis != FD_ROLL && axis != FD_PITCH)) {
+        return false;
+    }
+
+    if (state != AUTONOMOUS_MODE_EMERGENCY_HOVER || emergencyHoverStopCaptured) {
+        return false;
+    }
+
+    const uint32_t nowMs = (uint32_t)(micros() / 1000U);
+    if (!gpsVelocityIsUsable(nowMs)) {
+        return false;
+    }
+
+    const float northMps = gpsSol.velned.velN * 0.01f;
+    const float eastMps = gpsSol.velned.velE * 0.01f;
+    const float yawRad = DEGREES_TO_RADIANS(attitude.values.yaw * 0.1f);
+    const float bodyForwardMps = northMps * cos_approx(yawRad) + eastMps * sin_approx(yawRad);
+    const float bodyRightMps = -northMps * sin_approx(yawRad) + eastMps * cos_approx(yawRad);
+    const float bodySpeedMps = hypotf(bodyForwardMps, bodyRightMps);
+
+    if (bodySpeedMps < 0.20f) {
+        return false;
+    }
+
+    const float speedToAngleDegPerMps = 6.0f;
+    const float maxBrakeAngleDeg = 18.0f;
+    const float targetAngleDeg = axis == FD_PITCH ?
+        constrainf(bodyForwardMps * speedToAngleDegPerMps, -maxBrakeAngleDeg, maxBrakeAngleDeg) :
+        constrainf(-bodyRightMps * speedToAngleDegPerMps, -maxBrakeAngleDeg, maxBrakeAngleDeg);
+    *angleTargetDeg = targetAngleDeg;
+    return true;
+#else
+    UNUSED(axis);
+    UNUSED(angleTargetDeg);
+    return false;
 #endif
 }
 
@@ -507,14 +830,9 @@ static bool systemReady(void)
      * 此成员名称可能随版本变化。
      * 如果编译失败，请核对acceleration.h中的acc_t结构。
      */
-    /*
-     * SITL仿真阶段暂时不依赖这个标志。
-     * 真机版本后续再恢复。
-     */
-    // if (!acc.isAccelUpdatedAtLeastOnce) {
-    //     return false;
-    // }
-
+    if (!acc.isAccelUpdatedAtLeastOnce) {
+        return false;
+    }
 
     /*
      * 加速度计校准未完成时，继续等待。
@@ -528,14 +846,6 @@ static bool systemReady(void)
     if (!isfinite(acc.accMagnitude)) {               // 合加速度必须是有效浮点数
         return false;
     }
-
-    /*
-     * SITL仿真阶段暂时不依赖此标志。
-     */
-    // if (!acc.isAccelUpdatedAtLeastOnce) {
-    //     return false;
-    // }
-
 
 #else
 
@@ -600,6 +910,12 @@ void autonomousModeInit(void)
     nextAttemptAtUs = 0;
     emergencyHoverStartedAtUs = 0;
     emergencyHoverSettledStartedAtUs = 0;
+    levelRecoveryStartedAtUs = 0;
+    emergencyHoverCaptureStartedAtUs = 0;
+    emergencyHoverStableStartedAtUs = 0;
+    emergencyHoverBrakeSettledStartedAtUs = 0;
+    emergencyHoverEstimatedStopAltitudeCm = 0.0f;
+    emergencyHoverEstimatedStopAltitudeValid = false;
 
     /*
      * 清除解锁申请次数。
@@ -623,6 +939,8 @@ void autonomousModeInit(void)
      */
     releaseVelocityDownMps =
         DROP_WORST_CASE_DOWN_VELOCITY_MPS;
+    releaseYawDeg = 0.0f;
+    releaseYawValid = false;
 
     /*
      * 清除上一次仿真的成功标志。
@@ -632,11 +950,18 @@ void autonomousModeInit(void)
     emergencyHoverActive = false;
     emergencyHoverThrottle = 0.0f;
     emergencyHoverTargetAltitudeCm = 0.0f;
+    releaseControlAltitudeCm = 0.0f;
+    emergencyHoverLowestLocalAltitudeCm = 0.0f;
     releaseAltitudeCm = 0.0f;
     releaseAltitudeValid = false;
     emergencyHoverAltitudeValid = false;
     emergencyHoverDescentSeen = false;
     emergencyHoverStopCaptured = false;
+    emergencyHoverStable = false;
+    emergencyHoverBrakeSettled = false;
+    brakePulseActive = false;
+    emergencyHoverBrakePulseSeen = false;
+    previousDescentVelocityMps = 0.0f;
     autonomousControlAccepted = false;
     autonomousExitLatched = false;
 }
@@ -644,14 +969,24 @@ void autonomousModeInit(void)
 static bool updateEmergencyHoverClosedLoop(const timeUs_t nowUs)
 {
     if (!emergencyHoverAltitudeValid || !isAltitudeAvailable()) {
-        emergencyHoverThrottle = AUTONOMOUS_MODE_HOVER_THROTTLE;
+        emergencyHoverThrottle = autonomousAircraftHoverThrottle();
         emergencyHoverSettledStartedAtUs = 0;
         return false;
     }
 
     const float currentAltitudeCm = getAltitudeCmControl();
+    const float localAltitudeCm = currentAltitudeCm - releaseControlAltitudeCm;
+    if (!emergencyHoverStopCaptured) {
+        emergencyHoverLowestLocalAltitudeCm = fminf(
+            emergencyHoverLowestLocalAltitudeCm,
+            localAltitudeCm
+        );
+    }
     const float verticalVelocityCmS = getAltitudeDerivativeControl();
     const float descentVelocityMps = fmaxf(0.0f, -verticalVelocityCmS * 0.01f);
+#if ENABLE_SIMULATOR
+    const float descentVelocityDeltaMps = descentVelocityMps - previousDescentVelocityMps;
+#endif
     const float climbVelocityMps = fmaxf(0.0f, verticalVelocityCmS * 0.01f);
     const float altitudeDropM = fmaxf(0.0f, (emergencyHoverTargetAltitudeCm - currentAltitudeCm) * 0.01f);
 
@@ -660,82 +995,249 @@ static bool updateEmergencyHoverClosedLoop(const timeUs_t nowUs)
         emergencyHoverDescentSeen = true;
     }
 
-    const bool minimumRecoveryTimePassedForCapture =
-        cmpTimeUs(nowUs, emergencyHoverStartedAtUs) >= AUTONOMOUS_MODE_MIN_RECOVERY_US;
-    if (emergencyHoverDescentSeen &&
-        !emergencyHoverStopCaptured &&
-        minimumRecoveryTimePassedForCapture &&
-        altitudeDropM >= AUTONOMOUS_MODE_DROP_ASSIST_MAX_M &&
-        verticalVelocityCmS >= 0.0f) {
-        emergencyHoverTargetAltitudeCm = currentAltitudeCm + AUTONOMOUS_MODE_HOLD_TARGET_BIAS_CM;
-        emergencyHoverStopCaptured = true;
-        missionPhase = AUTONOMOUS_MISSION_HOVER_READY;
+    const bool attitudeReadyForBrake =
+        getMaxAbsTiltDeg() <= AUTONOMOUS_MODE_BRAKE_TILT_DEG;
+    const bool brakeShouldStart =
+        descentVelocityMps >= AUTONOMOUS_MODE_BRAKE_START_MPS ||
+        altitudeDropM >= AUTONOMOUS_MODE_BRAKE_START_DROP_M;
+    const bool descentNearlyStopped =
+        descentVelocityMps <= AUTONOMOUS_MODE_BRAKE_EXIT_MPS;
+    const bool noLongerDescending = verticalVelocityCmS >= 0.0f;
+
+    if (!emergencyHoverStopCaptured && !emergencyHoverBrakeSettled) {
+        if (attitudeReadyForBrake && brakeShouldStart) {
+            brakePulseActive = true;
+            emergencyHoverBrakePulseSeen = true;
+            if (descentNearlyStopped || noLongerDescending) {
+                if (emergencyHoverBrakeSettledStartedAtUs == 0) {
+                    emergencyHoverBrakeSettledStartedAtUs = nowUs;
+                }
+                if (cmpTimeUs(nowUs, emergencyHoverBrakeSettledStartedAtUs) >= AUTONOMOUS_MODE_BRAKE_SETTLE_CONFIRM_US) {
+                    emergencyHoverBrakeSettled = true;
+                    brakePulseActive = false;
+                    emergencyHoverCaptureStartedAtUs = 0;
+                }
+            } else {
+                emergencyHoverBrakeSettledStartedAtUs = 0;
+            }
+        } else {
+            brakePulseActive = false;
+            emergencyHoverBrakeSettledStartedAtUs = 0;
+        }
     }
+
+    const float predictedStopAltitudeCm = autonomousEstimateStopAltitudeCm(currentAltitudeCm, descentVelocityMps);
+    const float captureConfirmSeconds = AUTONOMOUS_MODE_CAPTURE_CONFIRM_US * 1e-6f;
+    const float predictedStopMovementLimitCm = fmaxf(
+        1.0f,
+        descentVelocityMps * captureConfirmSeconds * 100.0f
+    );
+    const bool predictedStopEstimateValid = emergencyHoverBrakePulseSeen && attitudeReadyForBrake;
+    const bool predictedStopEstimateStable = emergencyHoverEstimatedStopAltitudeValid &&
+        fabsf(predictedStopAltitudeCm - emergencyHoverEstimatedStopAltitudeCm) <= predictedStopMovementLimitCm;
+    const bool descentNotIncreasing =
+        descentVelocityMps <= previousDescentVelocityMps + AUTONOMOUS_MODE_CAPTURE_DESCENT_MARGIN_MPS;
+    const bool climbNotExcessive =
+        climbVelocityMps <= AUTONOMOUS_MODE_CAPTURE_MAX_CLIMB_MPS;
+    const bool captureCandidate =
+        !emergencyHoverStopCaptured &&
+        emergencyHoverBrakeSettled &&
+        emergencyHoverDescentSeen &&
+        emergencyHoverBrakePulseSeen &&
+        attitudeReadyForBrake &&
+        climbNotExcessive &&
+        descentNotIncreasing &&
+        predictedStopEstimateStable;
+
+    if (predictedStopEstimateValid) {
+        emergencyHoverEstimatedStopAltitudeCm = predictedStopAltitudeCm;
+        emergencyHoverEstimatedStopAltitudeValid = true;
+    } else {
+        emergencyHoverEstimatedStopAltitudeValid = false;
+    }
+
+    if (captureCandidate) {
+        if (emergencyHoverCaptureStartedAtUs == 0) {
+            emergencyHoverCaptureStartedAtUs = nowUs;
+        }
+        if (cmpTimeUs(nowUs, emergencyHoverCaptureStartedAtUs) >= AUTONOMOUS_MODE_CAPTURE_CONFIRM_US) {
+            brakePulseActive = false;
+            emergencyHoverTargetAltitudeCm = predictedStopAltitudeCm;
+            emergencyHoverStopCaptured = true;
+            emergencyHoverStableStartedAtUs = 0;
+#ifdef USE_ALTITUDE_HOLD
+            setAltitudeHoldTarget(emergencyHoverTargetAltitudeCm);
+#endif
+        }
+    } else if (!emergencyHoverStopCaptured) {
+        emergencyHoverCaptureStartedAtUs = 0;
+    }
+    previousDescentVelocityMps = descentVelocityMps;
+
+    if (emergencyHoverStopCaptured) {
+        brakePulseActive = false;
+    }
+
+    const float brakeVelocityBlend = descentVelocityMps > AUTONOMOUS_MODE_BRAKE_EXIT_MPS ? 1.0f : 0.0f;
+    const float brakeDropBlend = autonomousModeSmoothStep01(
+        (altitudeDropM - AUTONOMOUS_MODE_BRAKE_START_DROP_M) /
+        (AUTONOMOUS_MODE_BRAKE_FULL_DROP_M - AUTONOMOUS_MODE_BRAKE_START_DROP_M)
+    );
+    const bool brakeAllowed =
+        !emergencyHoverStopCaptured &&
+        attitudeReadyForBrake &&
+        !noLongerDescending;
+    const float brakeBlend = brakeAllowed ?
+        fmaxf(brakeVelocityBlend, brakeDropBlend) :
+        0.0f;
 
     const float activeAltitudeDropM = fmaxf(0.0f, (emergencyHoverTargetAltitudeCm - currentAltitudeCm) * 0.01f);
-    const float hoverThrottle = emergencyHoverStopCaptured ?
-        AUTONOMOUS_MODE_HOLD_HOVER_THROTTLE : AUTONOMOUS_MODE_HOVER_THROTTLE;
-    const float assistStartM = emergencyHoverStopCaptured ?
-        AUTONOMOUS_MODE_HOLD_ASSIST_START_M : AUTONOMOUS_MODE_DROP_ASSIST_START_M;
-    const float assistBrakeM = emergencyHoverStopCaptured ?
-        AUTONOMOUS_MODE_HOLD_ASSIST_BRAKE_M : AUTONOMOUS_MODE_DROP_ASSIST_BRAKE_M;
-    const float assistMaxM = emergencyHoverStopCaptured ?
-        AUTONOMOUS_MODE_HOLD_ASSIST_MAX_M : AUTONOMOUS_MODE_DROP_ASSIST_MAX_M;
-    const float assistPPerM = emergencyHoverStopCaptured ?
-        AUTONOMOUS_MODE_HOLD_ASSIST_P_PER_M : AUTONOMOUS_MODE_DROP_ASSIST_P_PER_M;
+    const float activeAltitudeErrorM = (emergencyHoverTargetAltitudeCm - currentAltitudeCm) * 0.01f;
+    const float hoverThrottle = autonomousAircraftHoverThrottle();
     float throttle = hoverThrottle;
 
-    if (activeAltitudeDropM >= assistMaxM) {
-        throttle = AUTONOMOUS_MODE_MAX_THROTTLE;
-    } else if (activeAltitudeDropM >= assistBrakeM) {
-        throttle = fmaxf(throttle, AUTONOMOUS_MODE_BRAKE_THROTTLE);
-    } else if (activeAltitudeDropM >= assistStartM) {
-        throttle = fmaxf(
-            throttle,
-            hoverThrottle + activeAltitudeDropM * assistPPerM
-        );
+    if (!emergencyHoverStopCaptured) {
+        if (!emergencyHoverBrakeSettled) {
+            throttle = brakePulseActive ?
+                AUTONOMOUS_MODE_BRAKE_FAST_THROTTLE :
+                AUTONOMOUS_MODE_BRAKE_FAST_THROTTLE * brakeBlend;
+
+            if (!attitudeReadyForBrake) {
+                throttle = fmaxf(throttle, autonomousAircraftMinThrottle());
+                if (getMaxAbsTiltDeg() > AUTONOMOUS_MODE_LEVEL_RECOVERY_GUARD_DEG) {
+                    throttle = fmaxf(throttle, autonomousAircraftLevelRecoveryThrottle());
+                }
+            }
+        } else {
+            throttle = AUTONOMOUS_MODE_BRAKE_FAST_THROTTLE * brakeBlend;
+
+            if (brakeBlend > 0.0f && activeAltitudeDropM >= AUTONOMOUS_MODE_DROP_ASSIST_MAX_M) {
+                throttle = fmaxf(throttle, autonomousAircraftMaxRecoveryThrottle());
+            }
+
+            if (climbVelocityMps > AUTONOMOUS_MODE_CAPTURE_MAX_CLIMB_MPS) {
+                throttle = fminf(
+                    throttle,
+                    hoverThrottle - climbVelocityMps * AUTONOMOUS_MODE_CLIMB_D_PER_MPS
+                );
+            }
+        }
+    } else {
+        const float altitudeAssistM = fmaxf(activeAltitudeErrorM, 0.0f);
+        const float altitudeAboveTargetM = fmaxf(-activeAltitudeErrorM, 0.0f);
+        const float climbSuppressionM = climbVelocityMps > AUTONOMOUS_MODE_SETTLE_VEL_CM_S * 0.01f ?
+            altitudeAboveTargetM :
+            0.0f;
+        const float descentBrakeMps = activeAltitudeErrorM >= -AUTONOMOUS_MODE_HOLD_DESCENT_BRAKE_WINDOW_M ?
+            descentVelocityMps :
+            0.0f;
+        throttle = hoverThrottle +
+            altitudeAssistM * AUTONOMOUS_MODE_HOLD_ASSIST_P_PER_M -
+            climbSuppressionM * AUTONOMOUS_MODE_HOLD_DESCENT_P_PER_M +
+            descentBrakeMps * AUTONOMOUS_MODE_DESCENT_D_PER_MPS -
+            climbVelocityMps * AUTONOMOUS_MODE_HOLD_CLIMB_D_PER_MPS;
+
+        if (currentAltitudeCm >= emergencyHoverTargetAltitudeCm - AUTONOMOUS_MODE_CEILING_MARGIN_CM &&
+            verticalVelocityCmS > AUTONOMOUS_MODE_SETTLE_VEL_CM_S) {
+            const float climbBlend = autonomousModeSmoothStep01(
+                (climbVelocityMps - AUTONOMOUS_MODE_SETTLE_VEL_CM_S * 0.01f) /
+                AUTONOMOUS_MODE_BRAKE_EXIT_MPS
+            );
+            throttle = fminf(
+                throttle,
+                hoverThrottle * (1.0f - climbBlend) +
+                    autonomousAircraftConvergenceMinThrottle() * climbBlend
+            );
+        }
     }
 
-    if (descentVelocityMps >= AUTONOMOUS_MODE_BRAKE_DESCENT_MPS) {
-        throttle = fmaxf(
-            throttle,
-            fmaxf(
-                AUTONOMOUS_MODE_BRAKE_THROTTLE,
-                hoverThrottle + descentVelocityMps * AUTONOMOUS_MODE_DESCENT_D_PER_MPS
-            )
-        );
-    } else if (descentVelocityMps > AUTONOMOUS_MODE_SETTLE_VEL_CM_S * 0.01f) {
-        throttle = fmaxf(
-            throttle,
-            hoverThrottle + descentVelocityMps * AUTONOMOUS_MODE_DESCENT_D_PER_MPS
-        );
-    } else if (climbVelocityMps > AUTONOMOUS_MODE_SETTLE_VEL_CM_S * 0.01f) {
-        throttle = hoverThrottle -
-            climbVelocityMps * (emergencyHoverStopCaptured ?
-                AUTONOMOUS_MODE_HOLD_CLIMB_D_PER_MPS :
-                AUTONOMOUS_MODE_CLIMB_D_PER_MPS);
-    }
-
-    if (emergencyHoverStopCaptured &&
+    const bool needAttitudeAuthority = getMaxAbsTiltDeg() > AUTONOMOUS_MODE_HOVER_STABLE_TILT_DEG;
+    const bool capturedAboveTargetAndClimbing = emergencyHoverStopCaptured &&
         currentAltitudeCm >= emergencyHoverTargetAltitudeCm - AUTONOMOUS_MODE_CEILING_MARGIN_CM &&
-        verticalVelocityCmS > AUTONOMOUS_MODE_SETTLE_VEL_CM_S) {
-        throttle = AUTONOMOUS_MODE_MIN_THROTTLE;
-    }
+        climbVelocityMps > AUTONOMOUS_MODE_SETTLE_VEL_CM_S * 0.01f;
+    const float capturedMinThrottle = needAttitudeAuthority ?
+        autonomousAircraftAttitudeMinThrottle() :
+        autonomousAircraftConvergenceMinThrottle();
+    const float minThrottle = emergencyHoverStopCaptured ?
+        (capturedAboveTargetAndClimbing ? autonomousAircraftConvergenceMinThrottle() : capturedMinThrottle) :
+        autonomousAircraftConvergenceMinThrottle();
+    const float maxThrottle = (!emergencyHoverStopCaptured && !emergencyHoverBrakeSettled) ?
+        1.0f :
+        autonomousAircraftMaxRecoveryThrottle();
+    emergencyHoverThrottle = fminf(fmaxf(throttle, minThrottle), maxThrottle);
 
-    emergencyHoverThrottle = fminf(fmaxf(throttle, AUTONOMOUS_MODE_MIN_THROTTLE), AUTONOMOUS_MODE_MAX_THROTTLE);
+#if ENABLE_SIMULATOR
+    static timeUs_t nextEmergencyHoverDebugAtUs;
+    if (nextEmergencyHoverDebugAtUs == 0 || cmpTimeUs(nowUs, nextEmergencyHoverDebugAtUs) >= 0) {
+        printf(
+            "[AUTONOMOUS_HOVER] t=%u alt=%.1fcm target=%.1fcm pred=%.1fcm vv=%.1fcm/s tilt=%.1f drop=%.2f dV=%.2f throttle=%.3f raw=%.3f min=%.3f captured=%d stable=%d pulse=%d brkDone=%d seen=%d att=%d start=%d stop=%d noDesc=%d notInc=%d climbOk=%d cand=%d\n",
+            (unsigned int)nowUs,
+            (double)currentAltitudeCm,
+            (double)emergencyHoverTargetAltitudeCm,
+            (double)predictedStopAltitudeCm,
+            (double)verticalVelocityCmS,
+            (double)getMaxAbsTiltDeg(),
+            (double)altitudeDropM,
+            (double)descentVelocityDeltaMps,
+            (double)emergencyHoverThrottle,
+            (double)throttle,
+            (double)minThrottle,
+            emergencyHoverStopCaptured ? 1 : 0,
+            emergencyHoverStable ? 1 : 0,
+            brakePulseActive ? 1 : 0,
+            emergencyHoverBrakeSettled ? 1 : 0,
+            emergencyHoverDescentSeen ? 1 : 0,
+            attitudeReadyForBrake ? 1 : 0,
+            brakeShouldStart ? 1 : 0,
+            descentNearlyStopped ? 1 : 0,
+            noLongerDescending ? 1 : 0,
+            descentNotIncreasing ? 1 : 0,
+            climbNotExcessive ? 1 : 0,
+            captureCandidate ? 1 : 0
+        );
+        nextEmergencyHoverDebugAtUs = nowUs + 200000;
+    }
+#endif
 
     const bool minimumRecoveryTimePassed =
         cmpTimeUs(nowUs, emergencyHoverStartedAtUs) >= AUTONOMOUS_MODE_MIN_RECOVERY_US;
     const bool verticalMotionStopped =
         fabsf(verticalVelocityCmS) <= AUTONOMOUS_MODE_SETTLE_VEL_CM_S;
 
-    if (emergencyHoverDescentSeen && minimumRecoveryTimePassed && verticalMotionStopped) {
+    const float hoverAltitudeErrorCm = emergencyHoverTargetAltitudeCm - currentAltitudeCm;
+    const bool hoverStableCandidate =
+        emergencyHoverStopCaptured &&
+        minimumRecoveryTimePassed &&
+        fabsf(hoverAltitudeErrorCm) <= AUTONOMOUS_MODE_HOVER_STABLE_ALT_ERROR_CM &&
+        fabsf(verticalVelocityCmS) <= AUTONOMOUS_MODE_HOVER_STABLE_VEL_CM_S &&
+        getMaxAbsTiltDeg() <= AUTONOMOUS_MODE_HOVER_STABLE_TILT_DEG;
+
+    if (hoverStableCandidate) {
+        if (emergencyHoverStableStartedAtUs == 0) {
+            emergencyHoverStableStartedAtUs = nowUs;
+        }
+        if (cmpTimeUs(nowUs, emergencyHoverStableStartedAtUs) >= AUTONOMOUS_MODE_HOVER_STABLE_CONFIRM_US) {
+            emergencyHoverStable = true;
+#ifdef USE_ALTITUDE_HOLD
+            setAltitudeHoldTarget(emergencyHoverTargetAltitudeCm);
+#endif
+            missionPhase = AUTONOMOUS_MISSION_HOVER_READY;
+        }
+    } else {
+        emergencyHoverStableStartedAtUs = 0;
+        emergencyHoverStable = false;
+        if (emergencyHoverStopCaptured) {
+            missionPhase = AUTONOMOUS_MISSION_DROP_RECOVERY;
+        }
+    }
+
+    if (emergencyHoverDescentSeen && emergencyHoverStopCaptured && minimumRecoveryTimePassed && verticalMotionStopped) {
         if (emergencyHoverSettledStartedAtUs == 0) {
             emergencyHoverSettledStartedAtUs = nowUs;
         }
         if (cmpTimeUs(nowUs, emergencyHoverSettledStartedAtUs) >= AUTONOMOUS_MODE_SETTLE_CONFIRM_US) {
-            emergencyHoverTargetAltitudeCm = currentAltitudeCm;
             missionPhase = AUTONOMOUS_MISSION_HOVER_READY;
+            return emergencyHoverStable;
         }
     } else {
         emergencyHoverSettledStartedAtUs = 0;
@@ -768,19 +1270,35 @@ static bool autonomousModeExternalExitRequested(void)
 
 static void autonomousModeReleaseControl(void)
 {
+    positionCancelAltitudeStatePreservation();
     autonomousControlAccepted = false;
     autonomousExitLatched = true;
     hoverRequested = false;
     emergencyHoverActive = false;
     emergencyHoverThrottle = 0.0f;
     emergencyHoverTargetAltitudeCm = 0.0f;
+#ifdef USE_ALTITUDE_HOLD
+    clearAltitudeHoldTarget();
+#endif
     emergencyHoverAltitudeValid = false;
     emergencyHoverDescentSeen = false;
+    emergencyHoverStopCaptured = false;
+    emergencyHoverStable = false;
+    emergencyHoverBrakeSettled = false;
+    emergencyHoverCaptureStartedAtUs = 0;
+    emergencyHoverStableStartedAtUs = 0;
+    emergencyHoverBrakeSettledStartedAtUs = 0;
+    emergencyHoverEstimatedStopAltitudeCm = 0.0f;
+    emergencyHoverEstimatedStopAltitudeValid = false;
+    brakePulseActive = false;
+    emergencyHoverBrakePulseSeen = false;
+    previousDescentVelocityMps = 0.0f;
     missionPhase = AUTONOMOUS_MISSION_IDLE;
 }
 
 void autonomousModeUpdate(const timeUs_t nowUs)
 {
+#if ENABLE_SIMULATOR
    static uint32_t cnt = 0;                                 // 调试计数器
    if ((cnt++ % 1000) == 0) {                              // 大约每1000次打印一次
         printf(
@@ -794,12 +1312,15 @@ void autonomousModeUpdate(const timeUs_t nowUs)
         );
 
     }
+#endif
 
 
     {
     if (bootStartedAtUs == 0) {      // 第一次进入状态机更新
         bootStartedAtUs = nowUs;     // 记录模块真正开始运行的时刻
     }
+
+    autonomousPrintZDiag(nowUs);
     
     /*
      * 功能关闭时直接进入DISABLED。
@@ -815,6 +1336,16 @@ void autonomousModeUpdate(const timeUs_t nowUs)
 
     if (!autonomousControlAccepted && autonomousModeEntryCommandRawActive() && !autonomousExitLatched) {
         autonomousControlAccepted = true;
+    }
+
+    const bool autonomousFlightState =
+        state == AUTONOMOUS_MODE_LEVEL_RECOVERY ||
+        state == AUTONOMOUS_MODE_EMERGENCY_HOVER ||
+        state == AUTONOMOUS_MODE_HOVER_ACTIVE;
+    if (autonomousFlightState && !ARMING_FLAG(ARMED)) {
+        changeState(AUTONOMOUS_MODE_ABORTED, nowUs);
+        updateSuccessMarkerDebug();
+        return;
     }
 
     if (autonomousModeExternalExitRequested()) {
@@ -851,8 +1382,10 @@ void autonomousModeUpdate(const timeUs_t nowUs)
      * 如果飞机已通过其他方式解锁，
      * 自主模式状态机也认为任务完成。
      */
-    if (ARMING_FLAG(ARMED) && state != AUTONOMOUS_MODE_EMERGENCY_HOVER) {
-        requestEmergencyHover(nowUs);
+    if (ARMING_FLAG(ARMED) &&
+        state != AUTONOMOUS_MODE_LEVEL_RECOVERY &&
+        state != AUTONOMOUS_MODE_EMERGENCY_HOVER) {
+        requestLevelRecovery(nowUs);
         return;
     }
 
@@ -999,12 +1532,16 @@ void autonomousModeUpdate(const timeUs_t nowUs)
 
             releaseAltitudeValid = isAltitudeAvailable();
             releaseAltitudeCm = releaseAltitudeValid ? getAltitudeCmControl() : 0.0f;
+            releaseControlAltitudeCm = releaseAltitudeCm;
+            emergencyHoverLowestLocalAltitudeCm = 0.0f;
 
             releaseInitialCondition.velocityDownMps = 0.0f;
             releaseInitialCondition.pitchDeg = 0.0f;
             releaseInitialCondition.rollDeg = 0.0f;
             releaseInitialCondition.yawRateDps = 0.0f;
             releaseInitialCondition.valid = false;
+            releaseYawDeg = attitude.values.yaw * 0.1f;
+            releaseYawValid = true;
 
             /*
              * 根据冻结的GPS快照或最坏值，
@@ -1072,7 +1609,7 @@ void autonomousModeUpdate(const timeUs_t nowUs)
          * 如果已经解锁成功，进入DONE。
          */
         if (ARMING_FLAG(ARMED)) {
-            requestEmergencyHover(nowUs);
+            requestLevelRecovery(nowUs);
             break;
         }
 
@@ -1139,32 +1676,46 @@ void autonomousModeUpdate(const timeUs_t nowUs)
         */
         attemptCount++;                      // 测试阶段用于确认每150ms增加一次
 
+#if ENABLE_SIMULATOR
         printf(
             "[AUTONOMOUS_MODE] attempt=%u, acc=%.3f, deadline=%u us\n",
             (unsigned int)attemptCount,                      // 当前申请次数
             (double)acc.accMagnitude,                        // 当前三轴合加速度
             (unsigned int)armDeadlineAtUs                    // 最晚申请时刻
         );                                                   // 输出到SITL终端
+#endif
 
         /*
          * 投放模式使用专用解锁路径。
          * 常规模式的tryArm()限制保持不变；这里仅旁路飞手/RC相关限制。
          */
+        autonomousPrintDiag(nowUs, "before_try_autonomous_arm");
+        if (releaseAltitudeValid && isAltitudeAvailable()) {
+            positionPreserveAltitudeStateOnNextArm();
+        } else {
+            positionCancelAltitudeStatePreservation();
+        }
         tryAutonomousArm();
+        autonomousPrintDiag(nowUs, "after_try_autonomous_arm");
 
         /*
          * 检查飞机是否已经通过其他方式解锁。
          */
         if (ARMING_FLAG(ARMED)) {
-            requestEmergencyHover(nowUs);
+            requestLevelRecovery(nowUs);
         }
 
         /*
          * tryArm()返回后检查实际解锁状态。
          */
         if (ARMING_FLAG(ARMED)) {
-            requestEmergencyHover(nowUs);
+            requestLevelRecovery(nowUs);
         }
+        break;
+
+    case AUTONOMOUS_MODE_LEVEL_RECOVERY:
+        updateLevelRecovery(nowUs);
+        updateSuccessMarkerDebug();
         break;
 
     case AUTONOMOUS_MODE_EMERGENCY_HOVER:
@@ -1212,7 +1763,10 @@ autonomousModeState_e autonomousModeGetState(void)
 
 bool autonomousModeShouldHoldArmed(void)
 {
-    return autonomousModeCommandActive() && (state == AUTONOMOUS_MODE_EMERGENCY_HOVER || state == AUTONOMOUS_MODE_HOVER_ACTIVE);
+    return autonomousModeCommandActive() &&
+        (state == AUTONOMOUS_MODE_LEVEL_RECOVERY ||
+         state == AUTONOMOUS_MODE_EMERGENCY_HOVER ||
+         state == AUTONOMOUS_MODE_HOVER_ACTIVE);
 }
 
 bool autonomousModeShouldForceHover(void)
@@ -1220,12 +1774,27 @@ bool autonomousModeShouldForceHover(void)
     return autonomousModeCommandActive() && ARMING_FLAG(ARMED) && hoverRequested;
 }
 
+bool autonomousModeShouldForcePositionHold(void)
+{
+    return autonomousModeCommandActive() &&
+        ARMING_FLAG(ARMED) &&
+        hoverRequested &&
+        (emergencyHoverStable || state == AUTONOMOUS_MODE_HOVER_ACTIVE);
+}
+
 bool autonomousModeOwnsFlightControl(void)
 {
     return autonomousModeCommandActive() &&
         (state == AUTONOMOUS_MODE_AUTO_ARM ||
+         state == AUTONOMOUS_MODE_LEVEL_RECOVERY ||
          state == AUTONOMOUS_MODE_EMERGENCY_HOVER ||
          state == AUTONOMOUS_MODE_HOVER_ACTIVE);
+}
+
+bool autonomousModeShouldSuppressRunawayTakeoff(void)
+{
+    return autonomousModeCommandActive() &&
+        state == AUTONOMOUS_MODE_LEVEL_RECOVERY;
 }
 
 bool autonomousModeShouldBypassRxLossFailsafe(void)
@@ -1258,5 +1827,61 @@ float autonomousModeGetEmergencyThrottle(void)
 }
 
 
+bool autonomousModeIsHoverStable(void)
+{
+    return autonomousModeCommandActive() && ARMING_FLAG(ARMED) && emergencyHoverStable;
+}
 
+void autonomousModeNotifyExternalNavigationActive(void)
+{
+    if (!autonomousModeCommandActive() || !ARMING_FLAG(ARMED) || !emergencyHoverStable) {
+        return;
+    }
+
+    missionPhase = AUTONOMOUS_MISSION_EXTERNAL_PATH;
+}
+
+static float wrapYawErrorDeg(const float errorDeg)
+{
+    float wrapped = errorDeg;
+    while (wrapped > 180.0f) {
+        wrapped -= 360.0f;
+    }
+    while (wrapped < -180.0f) {
+        wrapped += 360.0f;
+    }
+    return wrapped;
+}
+
+bool autonomousModeGetAttitudeRateSetpoint(const int axis, float *rateSetpointDps)
+{
+    if (!rateSetpointDps ||
+        !autonomousModeCommandActive() ||
+        !ARMING_FLAG(ARMED) ||
+        (state != AUTONOMOUS_MODE_LEVEL_RECOVERY &&
+         state != AUTONOMOUS_MODE_EMERGENCY_HOVER)) {
+        return false;
+    }
+
+    if (axis == FD_YAW) {
+        if (!releaseYawValid) {
+            return false;
+        }
+        const float currentYawDeg = attitude.values.yaw * 0.1f;
+        const float yawErrorDeg = wrapYawErrorDeg(releaseYawDeg - currentYawDeg);
+        *rateSetpointDps = constrainf(
+            yawErrorDeg * AUTONOMOUS_MODE_YAW_HOLD_P_DPS_PER_DEG,
+            -AUTONOMOUS_MODE_YAW_HOLD_LIMIT_DPS,
+            AUTONOMOUS_MODE_YAW_HOLD_LIMIT_DPS
+        );
+        return true;
+    }
+
+    /*
+     * Roll/pitch now use the official Angle/Horizon path in pid.c.
+     * Autonomous mode only keeps yaw anchored during recovery.
+     */
+    UNUSED(axis);
+    return false;
+}
 

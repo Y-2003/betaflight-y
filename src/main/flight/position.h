@@ -49,6 +49,8 @@ float getAltitudeCmControl(void);
 float getAltitudeDerivativeControl(void);
 void calculateEstimatedAltitude(void);
 void positionInit(void);
+void positionPreserveAltitudeStateOnNextArm(void);
+void positionCancelAltitudeStatePreservation(void);
 int32_t getEstimatedAltitudeCm(void);
 float getAltitudeAsl(void);
 int16_t getEstimatedVario(void);

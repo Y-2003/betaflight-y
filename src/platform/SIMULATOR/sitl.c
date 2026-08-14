@@ -107,6 +107,8 @@ static udpLink_t stateLink, pwmLink, pwmRawLink, rcLink;
 static pthread_mutex_t updateLock;
 static pthread_mutex_t mainLoopLock;
 static char simulator_ip[32] = "127.0.0.1";
+static double latencyLastFdmTimestamp = 0.0;
+static uint64_t latencyLastFdmRecvUs = 0;
 
 static const char *configFilePath = NULL;
 
@@ -267,8 +269,110 @@ int lockMainPID(void)
 #define ACC_SCALE (256 / 9.80665)
 #define GYRO_SCALE (16.4)
 
+static bool sitlLatencyLogEnabled(void)
+{
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *value = getenv("SITL_LATENCY_LOG");
+        enabled = value && value[0] && strcmp(value, "0") != 0;
+    }
+    return enabled != 0;
+}
+
+static bool sitlMotorLogEnabled(void)
+{
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *value = getenv("SITL_MOTOR_LOG");
+        enabled = value && value[0] && strcmp(value, "0") != 0;
+    }
+    return enabled != 0;
+}
+
+static bool sitlZDiagLogEnabled(void)
+{
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *value = getenv("SITL_Z_DIAG_LOG");
+        enabled = value && value[0] && strcmp(value, "0") != 0;
+    }
+    return enabled != 0;
+}
+
+static void sitlPrintZInput(const fdm_packet *pkt, const int32_t pressurePa)
+{
+    static double nextPrintTimestamp = 0.0;
+
+    if (!sitlZDiagLogEnabled() || pkt->timestamp < nextPrintTimestamp) {
+        return;
+    }
+
+    printf(
+        "SITL_Z_INPUT t_us=%u fdm_ts=%.6f alt_m=%.6f vel_up_mps=%.6f vel_down_mps=%.6f pressure_pa=%d\n",
+        (unsigned int)micros(),
+        pkt->timestamp,
+        pkt->position_xyz[2],
+        pkt->velocity_xyz[2],
+        -pkt->velocity_xyz[2],
+        pressurePa);
+    fflush(stdout);
+    nextPrintTimestamp = pkt->timestamp + 0.01;
+}
+
+static uint64_t sitlLatencyWallMicros(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
+}
+
+static void sitlPrintMotorPacket(const char *source)
+{
+    static uint64_t nextPrintUs = 0;
+    static float lastMotorSpeed[4] = { -1.0f, -1.0f, -1.0f, -1.0f };
+
+    if (!sitlMotorLogEnabled()) {
+        return;
+    }
+
+    const uint64_t nowUs = sitlLatencyWallMicros();
+    bool changed = nowUs >= nextPrintUs;
+    for (int i = 0; i < 4; i++) {
+        if (fabsf(pwmPkt.motor_speed[i] - lastMotorSpeed[i]) > 0.005f) {
+            changed = true;
+            break;
+        }
+    }
+
+    if (!changed) {
+        return;
+    }
+
+    printf("SITL_MOTOR_PACKET wall_us=%llu fdm_ts=%.6f source=%s m0=%.6f m1=%.6f m2=%.6f m3=%.6f\n",
+        (unsigned long long)nowUs,
+        latencyLastFdmTimestamp,
+        source,
+        (double)pwmPkt.motor_speed[0], (double)pwmPkt.motor_speed[1], (double)pwmPkt.motor_speed[2], (double)pwmPkt.motor_speed[3]);
+    fflush(stdout);
+
+    for (int i = 0; i < 4; i++) {
+        lastMotorSpeed[i] = pwmPkt.motor_speed[i];
+    }
+    nextPrintUs = nowUs + 200000;
+}
+
 static void sendMotorUpdate(void)
 {
+    if (sitlLatencyLogEnabled()) {
+        const uint64_t nowUs = sitlLatencyWallMicros();
+        printf("SITL_MOTOR_SEND wall_us=%llu fdm_ts=%.6f since_fdm_recv_us=%llu source=fdm_ack m0=%.6f m1=%.6f m2=%.6f m3=%.6f\n",
+            (unsigned long long)nowUs,
+            latencyLastFdmTimestamp,
+            (unsigned long long)(latencyLastFdmRecvUs ? nowUs - latencyLastFdmRecvUs : 0),
+            (double)pwmPkt.motor_speed[0], (double)pwmPkt.motor_speed[1], (double)pwmPkt.motor_speed[2], (double)pwmPkt.motor_speed[3]);
+        fflush(stdout);
+    }
+    sitlPrintMotorPacket("fdm_ack");
     udpSend(&pwmLink, &pwmPkt, sizeof(servo_packet));
 }
 
@@ -282,6 +386,15 @@ static void updateState(const fdm_packet* pkt)
     clock_gettime(CLOCK_MONOTONIC, &now_ts);
 
     const uint64_t realtime_now = micros64_real();
+    const uint64_t latencyWallNow = sitlLatencyWallMicros();
+    latencyLastFdmTimestamp = pkt->timestamp;
+    latencyLastFdmRecvUs = latencyWallNow;
+    if (sitlLatencyLogEnabled()) {
+        printf("SITL_FDM_RECV wall_us=%llu fdm_ts=%.6f\n",
+            (unsigned long long)latencyWallNow,
+            pkt->timestamp);
+        fflush(stdout);
+    }
     if (realtime_now > last_realtime + 500*1e3) { // 500ms timeout
         last_timestamp = pkt->timestamp;
         last_realtime = realtime_now;
@@ -295,7 +408,14 @@ static void updateState(const fdm_packet* pkt)
     }
 
     int16_t x,y,z;
+#if ENABLE_GAZEBO_BRIDGE
+    // Gazebo sends X in the mounted FRD sensor frame; it already matches the
+    // Betaflight accelerometer X convention.
+    x = constrain(pkt->imu_linear_acceleration_xyz[0] * ACC_SCALE, -32767, 32767);
+#else
+    // Legacy bridges use the original SITL packet convention.
     x = constrain(-pkt->imu_linear_acceleration_xyz[0] * ACC_SCALE, -32767, 32767);
+#endif
     y = constrain(-pkt->imu_linear_acceleration_xyz[1] * ACC_SCALE, -32767, 32767);
     z = constrain(-pkt->imu_linear_acceleration_xyz[2] * ACC_SCALE, -32767, 32767);
     virtualAccSet(virtualAccDev, x, y, z);
@@ -317,9 +437,12 @@ static void updateState(const fdm_packet* pkt)
     const double altMeters = pkt->position_xyz[2];
     const int32_t pressure = (int32_t)(101325.0 * pow(1.0 - 2.25577e-5 * altMeters, 5.25588));
     virtualBaroSet(pressure, 2500);
+    sitlPrintZInput(pkt, pressure);
 #else
     // Legacy bridges (X-Plane, RealFlight) supply pressure directly in fdm_packet
-    virtualBaroSet((int32_t)pkt->pressure, 2500);
+    const int32_t pressure = (int32_t)pkt->pressure;
+    virtualBaroSet(pressure, 2500);
+    sitlPrintZInput(pkt, pressure);
 #endif
     // Reconstruct the body-to-world (NWU) attitude quaternion from the packet.
     // Consumed by the direct-attitude path and by the virtual mag feed, which
@@ -351,15 +474,58 @@ static void updateState(const fdm_packet* pkt)
 
 #if defined(USE_VIRTUAL_MAG)
     {
-        // Synthetic earth field, NWU, 4096 counts: 60° inclination and 2° east
-        // declination so every body component is generically nonzero
-        // (compassEnabledAndCalibrated requires nonzero x, y and z). The 2°
-        // heading bias is negligible against scenario tolerances; the vertical
-        // component is ignored by imuCalcMagErr's horizontal projection.
+        // Synthetic earth field, NWU, 4096 counts: 60-degree inclination and
+        // 2-degree east declination so every body component is generically
+        // nonzero (compassEnabledAndCalibrated requires nonzero x, y and z).
         static const float fieldN = 2046.8f;
         static const float fieldW = -71.5f;
         static const float fieldU = -3547.2f;
-        // v_body = R(q)^T * v_world
+#if ENABLE_GAZEBO_BRIDGE
+        // Build the virtual mag in Betaflight's own rMat/Euler convention. A
+        // fixed post-hoc axis swap is only correct when level; tilted yaw needs
+        // the same roll/pitch/yaw convention used by imuCalcMagErr().
+        const float xx = attQx * attQx;
+        const float yy = attQy * attQy;
+        const float zz = attQz * attQz;
+        const float xy = attQx * attQy;
+        const float xz = attQx * attQz;
+        const float yz = attQy * attQz;
+        const float wx = attQw * attQx;
+        const float wy = attQw * attQy;
+        const float wz = attQw * attQz;
+        const float rNX = 1.0f - 2.0f * yy - 2.0f * zz;
+        const float rWX = 2.0f * (xy + wz);
+        const float rUX = 2.0f * (xz - wy);
+        const float rUY = 2.0f * (yz + wx);
+        const float rUZ = 1.0f - 2.0f * xx - 2.0f * yy;
+        const float rollRad = atan2f(rUY, rUZ);
+        const float pitchRad = asinf(constrainf(-rUX, -1.0f, 1.0f));
+        const float attYawRad = -atan2f(rWX, rNX);
+        const float yawRad = (1.5f * M_PIf) - attYawRad;
+
+        const float cr = cosf(rollRad);
+        const float sr = sinf(rollRad);
+        const float cp = cosf(pitchRad);
+        const float sp = sinf(pitchRad);
+        const float cy = cosf(yawRad);
+        const float sy = sinf(yawRad);
+
+        const float rN_X = cy * cp;
+        const float rN_Y = sy * cr + cy * sp * sr;
+        const float rN_Z = -sy * sr + cy * sp * cr;
+        const float rW_X = -sy * cp;
+        const float rW_Y = cy * cr - sy * sp * sr;
+        const float rW_Z = -cy * sr - sy * sp * cr;
+        const float rU_X = -sp;
+        const float rU_Y = cp * sr;
+        const float rU_Z = cp * cr;
+
+        const float magX = rN_X * fieldN + rW_X * fieldW + rU_X * fieldU;
+        const float magY = rN_Y * fieldN + rW_Y * fieldW + rU_Y * fieldU;
+        const float magZ = rN_Z * fieldN + rW_Z * fieldW + rU_Z * fieldU;
+        virtualMagSet(lrintf(magX), lrintf(magY), lrintf(magZ));
+#else
+        // Legacy bridges send the body-to-world quaternion directly.
         const float r00 = 1.0f - 2.0f * (attQy * attQy + attQz * attQz);
         const float r01 = 2.0f * (attQx * attQy - attQw * attQz);
         const float r02 = 2.0f * (attQx * attQz + attQw * attQy);
@@ -373,6 +539,7 @@ static void updateState(const fdm_packet* pkt)
         const float magY = r01 * fieldN + r11 * fieldW + r21 * fieldU;
         const float magZ = r02 * fieldN + r12 * fieldW + r22 * fieldU;
         virtualMagSet(lrintf(magX), lrintf(magY), lrintf(magZ));
+#endif
     }
 #endif
 
@@ -874,6 +1041,16 @@ static void pwmCompleteMotorUpdate(void)
 
     // get one "fdm_packet" can only send one "servo_packet"!!
     if (pthread_mutex_trylock(&updateLock) != 0) return;
+    if (sitlLatencyLogEnabled()) {
+        const uint64_t nowUs = sitlLatencyWallMicros();
+        printf("SITL_MOTOR_SEND wall_us=%llu fdm_ts=%.6f since_fdm_recv_us=%llu source=pwm_update m0=%.6f m1=%.6f m2=%.6f m3=%.6f\n",
+            (unsigned long long)nowUs,
+            latencyLastFdmTimestamp,
+            (unsigned long long)(latencyLastFdmRecvUs ? nowUs - latencyLastFdmRecvUs : 0),
+            (double)pwmPkt.motor_speed[0], (double)pwmPkt.motor_speed[1], (double)pwmPkt.motor_speed[2], (double)pwmPkt.motor_speed[3]);
+        fflush(stdout);
+    }
+    sitlPrintMotorPacket("pwm_update");
     udpSend(&pwmLink, &pwmPkt, sizeof(servo_packet));
     udpSend(&pwmRawLink, &pwmRawPkt, sizeof(servo_packet_raw));
 }

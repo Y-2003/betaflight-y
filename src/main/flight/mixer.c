@@ -46,6 +46,7 @@
 #include "fc/runtime_config.h"
 
 #include "flight/alt_hold.h"
+#include "flight/autonomous_mode.h"
 #include "flight/autopilot.h"
 #include "flight/failsafe.h"
 #include "flight/gps_rescue.h"
@@ -812,6 +813,14 @@ FAST_CODE_NOINLINE void mixTable(timeUs_t currentTimeUs)
     }
 #endif
 
+    const bool autonomousEmergencyThrottleOverride = autonomousModeHasEmergencyThrottleOverride();
+    const float autonomousEmergencyThrottle = autonomousEmergencyThrottleOverride ?
+        autonomousModeGetEmergencyThrottle() :
+        0.0f;
+    if (autonomousEmergencyThrottleOverride) {
+        throttle = autonomousEmergencyThrottle;
+    }
+
     motorMixRange = motorMixMax - motorMixMin;
 
     // note that here airmodeEnabled is true also when Launch Control is active
@@ -831,11 +840,14 @@ FAST_CODE_NOINLINE void mixTable(timeUs_t currentTimeUs)
         break;
     }
 
-    if (featureIsEnabled(FEATURE_MOTOR_STOP)
+    if (autonomousEmergencyThrottleOverride && autonomousEmergencyThrottle <= 0.0f) {
+        applyMotorStop();
+    } else if (featureIsEnabled(FEATURE_MOTOR_STOP)
         && ARMING_FLAG(ARMED)
         && !mixerRuntime.feature3dEnabled
         && !airmodeEnabled
         && !FLIGHT_MODE(GPS_RESCUE_MODE | ALT_HOLD_MODE | POS_HOLD_MODE)   // disable motor_stop while GPS Rescue / Alt Hold / Pos Hold is active
+        && !autonomousModeShouldForceHover()
         && (rcData[THROTTLE] < rxConfig()->mincheck)) {
         applyMotorStop();
     } else {
